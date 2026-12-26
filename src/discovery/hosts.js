@@ -179,6 +179,7 @@ function emptyHostResult(entry) {
     git: null,
     master: null,
     descriptors: [],
+    ancestors: [],
     facts: {},
     harnesses: {},
     warnings: [],
@@ -384,6 +385,13 @@ async function collectOneHost(entry, { harnesses, cutoffMs, includeOmp }, result
         !Array.isArray(descriptor.interactionSignals) &&
         (descriptor.kind === "raw" || descriptor.kind === "events"),
     );
+  const validAncestors =
+    Array.isArray(response.ancestors) &&
+    response.ancestors.every(
+      (session) =>
+        session &&
+        [session.id, session.key, session.path].every((value) => typeof value === "string" && value.length > 0),
+    );
   const validRecords = [response.harnesses, response.paths].every(
     (value) => value && typeof value === "object" && !Array.isArray(value),
   );
@@ -428,6 +436,7 @@ async function collectOneHost(entry, { harnesses, cutoffMs, includeOmp }, result
     );
   if (
     !validDescriptors ||
+    !validAncestors ||
     !validRecords ||
     !validScalars ||
     !validHarnesses ||
@@ -445,6 +454,7 @@ async function collectOneHost(entry, { harnesses, cutoffMs, includeOmp }, result
   result.home = response.home || result.home;
   result.harnesses = response.harnesses || {};
   result.descriptors = response.transcripts || [];
+  result.ancestors = response.ancestors;
   result.facts = response.paths || {};
   result.scanned = Object.values(result.harnesses).reduce((n, s) => n + (s?.scanned || 0), 0);
   result.self = Object.values(result.harnesses).reduce((n, s) => n + (s?.self || 0), 0);

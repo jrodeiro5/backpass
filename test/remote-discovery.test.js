@@ -147,6 +147,28 @@ test("a local copy of a remote Pi fork keeps the ancestry only the remote copy c
   assertSingletonObserver([lead, fork], lead.identity);
 });
 
+test("recent remote Pi forks share a lead older than the scan window", async () => {
+  const s = scenario();
+  const remoteDir = path.join(s.remoteHome, ".pi", "agent", "sessions", "-code-demo");
+  const leadPath = path.join(remoteDir, "lead.jsonl");
+  writePiSession(leadPath, "lead", s.remoteClone);
+  const old = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(leadPath, old, old);
+  for (const id of ["fork-1", "fork-2"]) {
+    writePiSession(path.join(remoteDir, `${id}.jsonl`), id, s.remoteClone, { parentSession: leadPath });
+  }
+
+  const scan = (since) =>
+    withRemotePiEnv(s, () =>
+      discoverProject(s.repoRoot, { discovery: { hosts: ["mac-home"], harnesses: ["pi"], since } }),
+    );
+  const lead = (await scan("all")).transcripts.find((transcript) => transcript.nativeId === "lead");
+  const recent = await scan("14d");
+  assert.equal(recent.perHost[0].error, null);
+  assert.deepEqual(recent.transcripts.map((transcript) => transcript.nativeId).sort(), ["fork-1", "fork-2"]);
+  assertSingletonObserver(recent.transcripts, lead.identity);
+});
+
 test("remote OMP subagents keep their parent's corroboration identity", async () => {
   const s = scenario();
   const sessionDir = path.join(s.remoteHome, ".omp", "agent", "sessions", "-repo-demo");

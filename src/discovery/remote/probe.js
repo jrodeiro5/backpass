@@ -92,8 +92,6 @@ async function descriptorFrom(adapter, row, id) {
       parentSessionId: row.parentSessionId,
       parentSessionPath: row.parentSessionPath,
       parentSessionStartedAt: row.parentSessionStartedAt,
-      /** A Pi header link, canonical on this host; discovery resolves it scan-wide. */
-      parentSession: row.parentSession,
       mtimeMs: row.mtimeMs || 0,
       bytes: row.bytes || 0,
       contentSignature,
@@ -131,12 +129,14 @@ async function discoverHarness(adapter, { cutoffMs, includeOmp }) {
 
   const candidates = adapter.enumerate({ cutoffMs, config: { discovery: { includeOmp } } });
   const scanContext = adapter.createScanContext?.();
+  const classifiedSessions = [];
   for (const candidate of candidates) {
     if (cutoffMs && candidate.mtimeMs < cutoffMs) continue;
     stats.scanned += 1;
     const classified = adapter.classify(candidate, { scanContext });
     if (!classified) continue;
     stats.classified += 1;
+    classifiedSessions.push({ candidate, descriptor: classified });
     const merged = { ...candidate, ...classified };
     let built;
     try {
@@ -161,13 +161,23 @@ async function discoverHarness(adapter, { cutoffMs, includeOmp }) {
     }
     out.push(descriptor);
   }
-  return { stats, descriptors: out, warnings };
+  // Header links only resolve here, where the paths are real. Sessions already sent carry
+  // their own; the rest of each chain (older than the window, say) goes as ancestors.
+  const links = new Map(
+    (adapter.resolveHeaderLinks?.(classifiedSessions, candidates) || []).map((session) => [session.key, session]),
+  );
+  for (const descriptor of out) {
+    descriptor.parentSession = links.get(descriptor.key)?.parentSession;
+    links.delete(descriptor.key);
+  }
+  return { stats, descriptors: out, ancestors: [...links.values()], warnings };
 }
 
 /** @param {{ harnesses?: string[], cutoffMs?: number | null, includeOmp?: boolean }} request */
 export async function discover({ harnesses = [], cutoffMs = null, includeOmp = false } = {}) {
   const harnessStats = Object.create(null);
   const descriptors = [];
+  const ancestors = [];
   const warnings = [];
   let selected = harnesses;
   if (!supportsNodeSqlite(process.version)) {
@@ -186,6 +196,7 @@ export async function discover({ harnesses = [], cutoffMs = null, includeOmp = f
       const result = await discoverHarness(adapter, { cutoffMs, includeOmp });
       harnessStats[harness] = result.stats;
       descriptors.push(...result.descriptors);
+      ancestors.push(...(result.ancestors || []));
       warnings.push(...result.warnings);
     } catch (err) {
       // Fail-soft per store, exactly as locally: an unreadable store is one named row,
@@ -210,6 +221,7 @@ export async function discover({ harnesses = [], cutoffMs = null, includeOmp = f
     home: os.homedir(),
     harnesses: harnessStats,
     transcripts: descriptors,
+    ancestors,
     paths: facts,
     warnings,
   };

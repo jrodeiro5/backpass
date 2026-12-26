@@ -1128,9 +1128,9 @@ const piHeader = (id, cwd, extra = {}) => [
   { type: "session", version: 3, id, timestamp: "2026-08-27T00:00:00.000Z", cwd, ...extra },
 ];
 
-async function discoverPi(repo, env) {
+async function discoverPi(repo, env, since = "all") {
   return withPiEnv(env, async () => {
-    const config = loadConfig(repo, { discovery: { harnesses: ["pi"], since: "all" } });
+    const config = loadConfig(repo, { discovery: { harnesses: ["pi"], since } });
     config.state = new State(repo).ensure();
     const repository = { name: "demo", root: repo, worktrees: [repo], remotes: [] };
     return discoverTranscripts({ repo: repository, config });
@@ -1229,6 +1229,70 @@ test("a warm Pi cache keeps one observer when the store is reached through anoth
     const lead = byNative(result, "lead-native");
     assert.equal(lead.path, path.join(store, "lead.jsonl"));
     assert.equal(byNative(result, "child-native").corroborationIdentity, lead.identity, store);
+  }
+});
+
+test("recent Pi forks share a lead older than the scan window, under the identity it has inside it", async () => {
+  const repo = initRepo();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "backpass-pi-old-lead-"));
+  const realStore = path.join(home, "store-real");
+  const linkStore = path.join(home, "store-link");
+  fs.mkdirSync(realStore);
+  fs.symlinkSync(realStore, linkStore);
+  const at = (name) => path.join(realStore, `${name}.jsonl`);
+  writeJsonl(at("lead"), piHeader("lead", repo));
+  writeJsonl(at("middle"), piHeader("middle", repo, { parentSession: at("lead") }));
+  writeJsonl(at("fork-1"), piHeader("fork-1", repo, { parentSession: at("middle") }));
+  writeJsonl(at("fork-2"), piHeader("fork-2", repo, { parentSession: at("lead") }));
+  const old = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  for (const name of ["lead", "middle"]) fs.utimesSync(at(name), old, old);
+
+  const env = { HOME: home, PI_CODING_AGENT_SESSION_DIR: linkStore };
+  const lead = byNative(await discoverPi(repo, env), "lead");
+  for (const pass of ["cold", "warm"]) {
+    const recent = await discoverPi(repo, env, "14d");
+    assert.deepEqual(recent.transcripts.map((transcript) => transcript.nativeId).sort(), ["fork-1", "fork-2"]);
+    for (const fork of recent.transcripts) assert.equal(fork.corroborationIdentity, lead.identity, pass);
+  }
+});
+
+test("a lead copied into a second local store stays one observer, the copy its fork names", async () => {
+  const repo = initRepo();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "backpass-pi-copied-lead-"));
+  const copied = path.join(home, ".pi", "agent", "sessions", "-repo-demo", "lead.jsonl");
+  const store = path.join(home, "second-store");
+  const named = path.join(store, "lead.jsonl");
+  for (const file of [copied, named]) writeJsonl(file, piHeader("lead", repo));
+  writeJsonl(path.join(store, "fork.jsonl"), piHeader("fork", repo, { parentSession: named }));
+
+  const env = { HOME: home, PI_CODING_AGENT_SESSION_DIR: store };
+  const result = await discoverPi(repo, env);
+  const namedLead = result.transcripts.find((transcript) => transcript.path === named);
+  assert.equal(result.transcripts.length, 3, "both copies are still analyzed");
+  assert.equal(byNative(result, "fork").corroborationIdentity, namedLead.identity);
+  assert.deepEqual([...new Set(result.transcripts.map((t) => t.corroborationIdentity))], [namedLead.identity]);
+
+  // Forks that name different copies are ambiguous, and still never split the lead.
+  writeJsonl(path.join(store, "fork-2.jsonl"), piHeader("fork-2", repo, { parentSession: copied }));
+  const ambiguous = await discoverPi(repo, env);
+  assert.equal(ambiguous.transcripts.length, 4);
+  assert.equal(new Set(ambiguous.transcripts.map((t) => t.corroborationIdentity)).size, 1);
+});
+
+test("a repointed parent symlink resolves the same on a warm and a cold Pi scan", async () => {
+  const repo = initRepo();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "backpass-pi-repointed-"));
+  const dir = path.join(home, ".pi", "agent", "sessions", "-repo-demo");
+  const at = (name) => path.join(dir, `${name}.jsonl`);
+  const link = path.join(home, "current.jsonl");
+  writeJsonl(at("lead-1"), piHeader("lead-1", repo));
+  writeJsonl(at("lead-2"), piHeader("lead-2", repo));
+  writeJsonl(at("fork"), piHeader("fork", repo, { parentSession: link }));
+  for (const lead of ["lead-1", "lead-2"]) {
+    fs.rmSync(link, { force: true });
+    fs.symlinkSync(at(lead), link);
+    const result = await discoverPi(repo, { HOME: home });
+    assert.equal(byNative(result, "fork").corroborationIdentity, byNative(result, lead).identity);
   }
 });
 

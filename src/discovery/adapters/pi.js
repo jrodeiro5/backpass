@@ -28,9 +28,9 @@ import {
  * observer provenance; nested layout alone marks automation. BB's Pi bridge writes the
  * same JSONL shape directly under `<bb-data-dir>/pi-bridge-sessions/`. Standard Pi child
  * sessions and `/fork`s instead name their parent's `.jsonl` in the header's
- * `parentSession`; classify only records that link as a canonical path (on the host it
- * was read on), and discovery resolves the chain once per scan (`linkHeaderAncestry`).
- * The link is ancestry only and never marks a session automated.
+ * `parentSession`; classify only records that raw link, `resolveHeaderLinks` resolves it
+ * on every scan (on the host it was read on), and discovery joins the chains across hosts
+ * (`linkHeaderAncestry`). The link is ancestry only and never marks a session automated.
  *
  * Entries form a parent/child tree but arrive in order, so a linear read is faithful.
  * `model_change` / `thinking_level_change` records give the model actually used
@@ -216,24 +216,61 @@ export function cacheDependency(candidate, options = {}) {
   ]);
 }
 
+function headerIdentity(entry, { path: file, mtimeMs }) {
+  return {
+    id: entry.id || path.basename(file, ".jsonl"),
+    startedAt: entry.timestamp ? Date.parse(entry.timestamp) : mtimeMs,
+    ...(typeof entry.parentSession === "string" && entry.parentSession ? { parentSession: entry.parentSession } : {}),
+  };
+}
+
+/**
+ * The classified sessions, followed by every ancestor their header chains name that was
+ * not classified because it is older than the window. Each `parentSession` comes back as
+ * a canonical path, resolved now rather than cached, so a repointed symlink reads the same
+ * on a warm and a cold scan. Only enumerated files are read: a header cannot point the
+ * scan at a file outside the configured stores.
+ *
+ * @param {{ candidate: any, descriptor: any }[]} classified
+ * @param {any[]} candidates everything `enumerate` returned, in the window or not
+ */
+export function resolveHeaderLinks(classified, candidates) {
+  const candidateByKey = new Map(candidates.map((candidate) => [candidate.key, candidate]));
+  const visited = new Set();
+  const sessions = [];
+  /** @param {any} candidate @param {{ id: string, startedAt: number, parentSession?: string }} identity */
+  const add = (candidate, { id, startedAt, parentSession }) => {
+    visited.add(candidate.key);
+    const parent = parentSession && canonicalPath(path.resolve(path.dirname(candidate.path), parentSession));
+    sessions.push({ id, startedAt, parentSession: parent, key: candidate.key, path: candidate.path });
+  };
+  for (const { candidate, descriptor } of classified) add(candidate, descriptor);
+  // Ancestors are appended while iterating, so each chain is followed to its end.
+  for (const { parentSession: key } of sessions) {
+    const candidate = candidateByKey.get(key);
+    if (!candidate || visited.has(key)) continue;
+    visited.add(key);
+    const entry = readSessionHeader(candidate.path, { omp: candidate.omp });
+    if (entry?.type === "session") add(candidate, headerIdentity(entry, candidate));
+  }
+  return sessions;
+}
+
 /** @param {{ scanContext?: { parentHeaders: Map<string, { entry: any, stat: import("node:fs").Stats, fingerprint: string } | null> } }} [options] */
 export function classify(candidate, options = {}) {
   const { scanContext } = options;
   const entry = readSessionHeader(candidate.path, { omp: candidate.omp });
   if (!entry || entry.type !== "session" || !entry.cwd) return null;
 
+  /** @type {Record<string, any>} */
   const descriptor = {
-    id: entry.id || path.basename(candidate.path, ".jsonl"),
+    ...headerIdentity(entry, candidate),
     cwd: entry.cwd,
     gitBranch: null,
     remotes: [],
-    startedAt: entry.timestamp ? Date.parse(entry.timestamp) : candidate.mtimeMs,
     model: null,
     interactionSignals: candidate.subagent ? { source: "subagent" } : emptyInteractionSignals(),
   };
-  if (typeof entry.parentSession === "string" && entry.parentSession) {
-    descriptor.parentSession = canonicalPath(path.resolve(path.dirname(candidate.path), entry.parentSession));
-  }
 
   for (const ancestorPath of candidate.subagent ? ancestorSessionPaths(candidate.path) : []) {
     const ancestorInfo = readParentSession(ancestorPath, scanContext);

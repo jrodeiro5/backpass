@@ -243,6 +243,12 @@ sessions under `~/.bb/pi-bridge-sessions/`. It also honors `PI_CODING_AGENT_DIR`
 set in backpass's environment. When roots overlap, backpass scans every applicable layout
 and reads each JSONL file once.
 
+A Pi child session or `/fork` names the session it came from in its header. Backpass
+follows that link to the first session of the chain, even when it is older than `--since`
+or on an SSH host, and counts the whole family as one corroborating observer. The link
+never makes a session non-interactive. A session whose parent file is gone, or outside
+the scanned stores, counts as its own observer.
+
 OMP (Oh My Pi) collection is **off by default**. Set `discovery.includeOmp` to `true` in
 `.backpassrc.json` or your [personal config](#configuration) to also read
 `~/.omp/agent/sessions/` through the Pi adapter:

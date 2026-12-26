@@ -78,7 +78,7 @@ export async function discoverTranscripts({
 
   const transcripts = [];
   const identities = new Set();
-  /** Every classified Pi session, in or out of this corpus, for `linkHeaderAncestry`. */
+  /** Every classified Pi session and its header ancestors, in or out of this corpus, for `linkHeaderAncestry`. */
   const piSessions = [];
   const perHarness = {};
   let cacheDirty = false;
@@ -214,10 +214,11 @@ function remoteTranscripts(result, entry, { scope, repo, config, strict, identit
   const userFilter = scope?.kind === "user";
   const out = [];
 
+  piSessions.push(...result.ancestors.map((session) => ({ ...session, host: result.host })));
   for (const descriptor of result.descriptors) {
     const adapter = getAdapter(descriptor.harness);
     if (!adapter) continue;
-    if (descriptor.harness === "pi") piSessions.push(piSession(descriptor, result.host, descriptor));
+    if (descriptor.harness === "pi") piSessions.push({ ...descriptor, host: result.host });
     const association = associateFn(
       { cwd: descriptor.cwd, remotes: descriptor.remotes || [], gitRoot: descriptor.gitRoot },
       { facts: result.facts, host: result.host, home: result.home || "" },
@@ -252,32 +253,34 @@ function remoteTranscripts(result, entry, { scope, repo, config, strict, identit
 
 /**
  * Pi child sessions and `/fork`s name their parent file in the header (`parentSession`,
- * recorded canonical on its host). Resolve every link once per scan, against every
- * classified Pi session on every host - including ones outside this corpus - and give
- * each linked transcript its root ancestor as observer. Links are merged per native id,
- * so a copy whose parent only exists on another host still inherits that ancestry. A
- * cycle settles on its smallest native id; an unresolvable link leaves the session its
- * own observer. Ancestry only: interaction is never derived from it. Runs before the
- * cross-host dedup, which then reconciles observers of copies as it does for OMP.
+ * resolved on its own host by `resolveHeaderLinks`). Join those links once per scan, over
+ * every Pi session on every host - including ones outside this corpus or older than the
+ * window - and give each linked transcript its root ancestor as observer. Links are merged
+ * per native id, so a copy whose parent only exists on another host still inherits that
+ * ancestry. When a root has several copies, the one on the transcript's host wins, then
+ * the one a link names; the root's other copies on that host share its observer, since
+ * they are the same lead. A cycle settles on its smallest native id; an unresolvable link
+ * leaves the session its own observer. Ancestry only: interaction is never derived from
+ * it. Runs before the cross-host dedup, which then reconciles observers of copies as it
+ * does for OMP.
  */
-function piSession(descriptor, host, { key, path }) {
-  const { id, startedAt, parentSession } = descriptor;
-  return { id, startedAt, parentSession, host, key, path };
-}
-
 function linkHeaderAncestry(transcripts, piSessions) {
-  const idByPath = new Map();
-  const sessionByIdHost = new Map();
-  for (const session of piSessions) {
-    idByPath.set(`${session.host || ""}\n${session.key}`, session.id);
-    const idHost = `${session.id}\n${session.host || ""}`;
-    if (!sessionByIdHost.has(idHost)) sessionByIdHost.set(idHost, session);
-    if (!sessionByIdHost.has(session.id)) sessionByIdHost.set(session.id, session);
-  }
+  const onHost = (host, value) => `${host || ""}\n${value}`;
+  const sessionByPath = new Map(piSessions.map((session) => [onHost(session.host, session.key), session]));
   const parentOf = new Map();
+  const named = new Set();
   for (const session of piSessions) {
-    const parent = session.parentSession && idByPath.get(`${session.host || ""}\n${session.parentSession}`);
-    if (parent && !parentOf.has(session.id)) parentOf.set(session.id, parent);
+    const parent = session.parentSession && sessionByPath.get(onHost(session.host, session.parentSession));
+    if (!parent) continue;
+    named.add(parent);
+    if (!parentOf.has(session.id)) parentOf.set(session.id, parent.id);
+  }
+  const parentIds = new Set(parentOf.values());
+  const observers = new Map();
+  for (const session of [...piSessions.filter((candidate) => named.has(candidate)), ...piSessions]) {
+    for (const key of [onHost(session.host, session.id), session.id]) {
+      if (!observers.has(key)) observers.set(key, session);
+    }
   }
   for (const transcript of transcripts) {
     if (transcript.harness !== "pi" || transcript.parentSessionId) continue;
@@ -288,14 +291,14 @@ function linkHeaderAncestry(transcripts, piSessions) {
       next = parentOf.get(next);
     }
     const root = next === undefined ? chain.at(-1) : chain.slice(chain.indexOf(next)).sort()[0];
-    if (root === transcript.nativeId) continue;
-    const observer = sessionByIdHost.get(`${root}\n${transcript.host || ""}`) || sessionByIdHost.get(root);
-    transcript.parentSessionId = root;
+    if (!parentIds.has(root)) continue;
+    const observer = observers.get(onHost(transcript.host, root)) || observers.get(root);
+    if (root !== transcript.nativeId) transcript.parentSessionId = root;
     transcript.corroborationIdentity = transcriptIdentity({
       harness: "pi",
       nativeId: root,
       path: observer.path,
-      host: observer.host || null,
+      host: observer.host,
     });
     transcript.corroborationNativeId = root;
     transcript.corroborationStartedAt = observer.startedAt ?? transcript.startedAt;
@@ -425,6 +428,7 @@ function discoverFiles(
 ) {
   const candidates = adapter.enumerate({ cutoffMs, repo, config });
   const scanContext = adapter.createScanContext?.();
+  const classified = [];
   const out = [];
 
   const hasCacheDependency = typeof adapter.cacheDependency === "function";
@@ -470,7 +474,7 @@ function discoverFiles(
       stats.skipped += 1;
       continue;
     }
-    if (adapter.name === "pi") piSessions.push(piSession(descriptor, null, candidate));
+    classified.push({ candidate, descriptor });
 
     const association = associateFn({
       cwd: descriptor.cwd,
@@ -496,6 +500,9 @@ function discoverFiles(
     out.push(transcript);
   }
 
+  for (const session of adapter.resolveHeaderLinks?.(classified, candidates) || []) {
+    piSessions.push({ ...session, host: null });
+  }
   return out;
 }
 

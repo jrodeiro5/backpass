@@ -156,21 +156,27 @@ test("pi adapter reads the session header and drops thinking blocks", () => {
   assert.equal(toolCall.result, "nothing to commit");
 });
 
-test("pi adapter records a header-linked session's parent as a canonical path, never as automation", () => {
+test("pi adapter records a header-linked session's raw parent link, never as automation", () => {
   const file = path.join(FIXTURES, "pi-child-session.jsonl");
   const child = pi.classify(candidateFor(file));
   assert.equal(child.id, "pi-child-5678");
-  assert.equal(child.parentSession, fs.realpathSync(path.join(FIXTURES, "pi-session.jsonl")));
+  assert.equal(child.parentSession, "pi-session.jsonl", "the cached link is not resolved");
   assert.deepEqual(child.interactionSignals, {}, "Pi's /fork writes parentSession too");
   assert.equal(child.parentSessionId, undefined, "ancestry is resolved scan-wide, not per file");
   assert.equal(pi.read({ path: file }).model, "gpt-5.6-sol");
   assert.equal(pi.classify(candidateFor(path.join(FIXTURES, "pi-session.jsonl"))).parentSession, undefined);
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "backpass-pi-orphan-"));
-  const orphan = path.join(dir, "orphan.jsonl");
-  const header = { type: "session", version: 3, id: "orphan", cwd: "/repo/demo", parentSession: "gone.jsonl" };
-  fs.writeFileSync(orphan, `${JSON.stringify(header)}\n`);
-  assert.equal(pi.classify(candidateFor(orphan)).parentSession, path.join(fs.realpathSync(dir), "gone.jsonl"));
+  const [candidate, lead] = [file, path.join(FIXTURES, "pi-session.jsonl")].map((sessionPath) => ({
+    ...candidateFor(sessionPath),
+    key: fs.realpathSync(sessionPath),
+  }));
+  const classified = [{ candidate, descriptor: child }];
+  const [link, parent, ...rest] = pi.resolveHeaderLinks(classified, [candidate, lead]);
+  assert.equal(link.parentSession, fs.realpathSync(path.join(FIXTURES, "pi-session.jsonl")));
+  assert.equal(parent.key, link.parentSession, "an unclassified ancestor is read from its header");
+  assert.equal(parent.id, pi.classify(candidateFor(path.join(FIXTURES, "pi-session.jsonl"))).id);
+  assert.deepEqual(rest, []);
+  assert.equal(pi.resolveHeaderLinks(classified, [candidate]).length, 1, "a file outside the stores is never read");
 });
 
 test("pi header reads stop at the first line and a warm cache check reads nothing", () => {
